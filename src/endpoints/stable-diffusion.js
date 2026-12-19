@@ -1316,29 +1316,144 @@ chutes.post('/models', async (request, response) => {
             return response.sendStatus(400);
         }
 
-        const modelsResponse = await fetch('https://api.chutes.ai/chutes/?template=diffusion&include_public=true&limit=999', {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${key}`,
-                'Content-Type': 'application/json',
-            },
-        });
-
-        if (!modelsResponse.ok) {
-            console.warn('Chutes returned an error.');
-            return response.sendStatus(500);
-        }
-
-        const data = await modelsResponse.json();
-
-        const chutesData = /** @type {{items: Array<{name: string}>}} */ (data);
-        const models = chutesData.items.map(x => ({ value: x.name, text: x.name })).sort((a, b) => a?.text?.localeCompare(b?.text));
+        const models = await loadChutesImageModels(key);
         return response.send(models);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
     }
 });
+
+/**
+ * Image endpoints of public Chutes chutes, keyed by model value ("chute:<slug><path>").
+ * @type {Map<string, {slug: string, path: string, properties: Record<string, any>}>}
+ */
+const chutesImageCords = new Map();
+
+/**
+ * Extracts the input properties of a chute endpoint ("cord").
+ * The public schema wraps the actual input in a single reference property ("input_args" or "args").
+ * @param {any} cord Cord definition from the Chutes API
+ * @returns {{properties: Record<string, any>, required: string[]}}
+ */
+function getChutesCordInput(cord) {
+    const schema = cord?.input_schema ?? {};
+    const definitions = schema.definitions ?? {};
+    const wrappers = Object.values(schema.properties ?? {});
+    const ref = wrappers.length === 1 ? wrappers[0]?.$ref : undefined;
+    const definition = ref ? definitions[String(ref).split('/').pop()] : schema;
+    return {
+        properties: definition?.properties ?? {},
+        required: Array.isArray(definition?.required) ? definition.required : [],
+    };
+}
+
+/**
+ * Checks if a cord is a plain text-to-image endpoint (prompt in, image out).
+ * @param {any} cord Cord definition from the Chutes API
+ * @returns {boolean}
+ */
+function isChutesTextToImageCord(cord) {
+    if (!String(cord?.output_content_type ?? '').startsWith('image/')) {
+        return false;
+    }
+    const { properties, required } = getChutesCordInput(cord);
+    // Endpoints that need an input image (edits) or a model switch are skipped;
+    // multi-model chutes also expose one endpoint per model.
+    return 'prompt' in properties && !('model' in properties) && required.every(x => x === 'prompt');
+}
+
+/**
+ * Loads the text-to-image models available on Chutes.
+ * Legacy "diffusion" template chutes are listed by name, others by their image endpoints.
+ * @param {string} key Chutes API key
+ * @returns {Promise<{value: string, text: string}[]>}
+ */
+async function loadChutesImageModels(key) {
+    const headers = { 'Authorization': `Bearer ${key}` };
+    const listResponse = await fetch('https://api.chutes.ai/chutes/?include_public=true&limit=1000', { headers });
+
+    if (!listResponse.ok) {
+        console.warn('Chutes returned an error.', listResponse.status);
+        return [];
+    }
+
+    const data = /** @type {{items: Array<{chute_id: string, name: string, slug: string, standard_template?: string|null}>}} */ (await listResponse.json());
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const models = items.filter(x => x.standard_template === 'diffusion').map(x => ({ value: x.name, text: x.name }));
+    const candidates = items.filter(x => !x.standard_template && x.chute_id && /^[a-z0-9-]+$/.test(x.slug ?? ''));
+
+    const details = await Promise.allSettled(candidates.map(async (chute) => {
+        const detailResponse = await fetch(`https://api.chutes.ai/chutes/${encodeURIComponent(chute.chute_id)}`, { headers });
+        return detailResponse.ok ? { chute, detail: /** @type {any} */ (await detailResponse.json()) } : null;
+    }));
+
+    chutesImageCords.clear();
+    for (const result of details) {
+        if (result.status !== 'fulfilled' || !result.value) {
+            continue;
+        }
+        const { chute, detail } = result.value;
+        for (const cord of (Array.isArray(detail?.cords) ? detail.cords : [])) {
+            const cordPath = String(cord?.public_api_path ?? cord?.path ?? '');
+            if (!/^\/[A-Za-z0-9_/-]+$/.test(cordPath) || !isChutesTextToImageCord(cord)) {
+                continue;
+            }
+            const value = `chute:${chute.slug}${cordPath}`;
+            chutesImageCords.set(value, { slug: chute.slug, path: cordPath, properties: getChutesCordInput(cord).properties });
+            models.push({ value, text: cordPath === '/generate' ? chute.name : `${chute.name} ${cordPath}` });
+        }
+    }
+
+    return models.sort((a, b) => a.text.localeCompare(b.text));
+}
+
+/**
+ * Clamps a number to the bounds of a JSON schema property.
+ * @param {number} value Value to clamp
+ * @param {any} property JSON schema property (may use anyOf)
+ * @returns {number}
+ */
+function clampToChutesProperty(value, property) {
+    const bounds = [property, ...(Array.isArray(property?.anyOf) ? property.anyOf : [])];
+    const minimum = bounds.find(x => typeof x?.minimum === 'number')?.minimum ?? -Infinity;
+    const maximum = bounds.find(x => typeof x?.maximum === 'number')?.maximum ?? Infinity;
+    return Math.min(Math.max(value, minimum), maximum);
+}
+
+/**
+ * Builds the request body for a chute image endpoint, sending only the fields it accepts.
+ * @param {Record<string, any>} properties Input properties of the endpoint
+ * @param {any} body Request body from the client
+ * @returns {Record<string, any>}
+ */
+function buildChutesImageInput(properties, body) {
+    const input = { prompt: String(body.prompt ?? '') };
+    const setNumber = (/** @type {string} */ name, /** @type {any} */ value, integer = true) => {
+        const number = Number(value);
+        if (name in properties && Number.isFinite(number)) {
+            const clamped = clampToChutesProperty(number, properties[name]);
+            input[name] = integer ? Math.round(clamped) : clamped;
+        }
+    };
+
+    if ('negative_prompt' in properties && body.negative_prompt) {
+        input.negative_prompt = String(body.negative_prompt);
+    }
+    setNumber('width', body.width || 1024);
+    setNumber('height', body.height || 1024);
+    setNumber('num_inference_steps', body.steps);
+    if ('true_cfg_scale' in properties) {
+        setNumber('true_cfg_scale', body.guidance_scale, false);
+    } else {
+        setNumber('guidance_scale', body.guidance_scale, false);
+    }
+    if (Number.isInteger(body.seed) && body.seed >= 0) {
+        setNumber('seed', body.seed);
+    }
+
+    return input;
+}
 
 chutes.post('/generate', async (request, response) => {
     try {
@@ -1349,19 +1464,36 @@ chutes.post('/generate', async (request, response) => {
             return response.sendStatus(400);
         }
 
-        const bodyParams = {
-            model: request.body.model,
-            prompt: request.body.prompt,
-            negative_prompt: request.body.negative_prompt,
-            guidance_scale: request.body.guidance_scale || 7.0,
-            width: request.body.width || 1024,
-            height: request.body.height || 1024,
-            num_inference_steps: request.body.steps || 10,
-        };
+        const model = String(request.body.model ?? '');
+        let url = 'https://image.chutes.ai/generate';
+        let bodyParams;
 
-        console.debug('Chutes request:', bodyParams);
+        if (model.startsWith('chute:')) {
+            if (!chutesImageCords.has(model)) {
+                await loadChutesImageModels(key);
+            }
+            const cord = chutesImageCords.get(model);
+            if (!cord) {
+                console.warn('Chutes image model not found:', model);
+                return response.status(400).send('Chutes image model not found. Refresh the model list.');
+            }
+            url = `https://${cord.slug}.chutes.ai${cord.path}`;
+            bodyParams = buildChutesImageInput(cord.properties, request.body);
+        } else {
+            bodyParams = {
+                model: model,
+                prompt: request.body.prompt,
+                negative_prompt: request.body.negative_prompt,
+                guidance_scale: request.body.guidance_scale || 7.0,
+                width: request.body.width || 1024,
+                height: request.body.height || 1024,
+                num_inference_steps: request.body.steps || 10,
+            };
+        }
 
-        const result = await fetch('https://image.chutes.ai/generate', {
+        console.debug('Chutes request:', url, bodyParams);
+
+        const result = await fetch(url, {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${key}`,
@@ -1372,14 +1504,16 @@ chutes.post('/generate', async (request, response) => {
 
         if (!result.ok) {
             const text = await result.text();
-            console.warn('Chutes returned an error:', text);
-            return response.sendStatus(500);
+            console.warn('Chutes returned an error:', result.status, text);
+            return response.status(500).send(text);
         }
 
+        const contentType = String(result.headers.get('content-type') ?? '');
+        const format = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
         const buffer = await result.arrayBuffer();
         const base64 = Buffer.from(buffer).toString('base64');
 
-        return response.send({ image: base64 });
+        return response.send({ image: base64, format });
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);

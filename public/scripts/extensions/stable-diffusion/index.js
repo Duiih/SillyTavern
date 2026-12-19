@@ -4379,12 +4379,13 @@ async function generateChutesImage(prompt, negativePrompt, signal) {
             height: extension_settings.sd.height,
             steps: extension_settings.sd.steps,
             guidance_scale: extension_settings.sd.scale,
+            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
         }),
     });
 
     if (result.ok) {
         const data = await result.json();
-        return { format: 'jpg', data: data.image };
+        return { format: data.format || 'jpg', data: data.image };
     } else {
         const text = await result.text();
         throw new Error(text);
