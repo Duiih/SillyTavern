@@ -2457,6 +2457,14 @@ async function loadVladModels() {
 async function loadNovelModels() {
     return [
         {
+            value: 'nai-diffusion-5-full',
+            text: 'NAI Diffusion Anime V5 (Full)',
+        },
+        {
+            value: 'nai-diffusion-5-curated',
+            text: 'NAI Diffusion Anime V5 (Curated)',
+        },
+        {
             value: 'nai-diffusion-4-5-full',
             text: 'NAI Diffusion Anime V4.5 (Full)',
         },
@@ -4013,7 +4021,8 @@ function getNovelParams() {
     }
 
     if (extension_settings.sd.sampler === 'ddim' ||
-        ['nai-diffusion-4-curated-preview', 'nai-diffusion-4-full'].includes(extension_settings.sd.model)) {
+        ['nai-diffusion-4-curated-preview', 'nai-diffusion-4-full'].includes(extension_settings.sd.model) ||
+        String(extension_settings.sd.model).startsWith('nai-diffusion-5')) {
         sm = false;
         sm_dyn = false;
     }
